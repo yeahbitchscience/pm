@@ -3,14 +3,15 @@
 import asyncio
 import logging
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Optional, List
 
 from ..api import DataAPIClient, GammaAPIClient
 from ..config import Config
-from ..models import EnrichedTrade, EnrichedAlertData, MarketInfo, UserInfo
+from ..models import EnrichedTrade, EnrichedAlertData
 from .cache import Cache, ProcessedTradesCache
 from .discord import TieredDiscordNotifier
-from .filter import EnrichedBetFilter
+from .filter import BaseBetFilter
+from .routing import TierRouter, AlertTier
 
 logger = logging.getLogger(__name__)
 
@@ -20,9 +21,9 @@ class PolymarketMonitor:
     
     Orchestrates:
     - Polling for new trades
-    - Filtering based on criteria
-    - Enriching with user trade count and account age
-    - Sending tiered Discord notifications
+    - Base filtering (BUY, price < 0.70, bet > $999)
+    - Tiered routing to specific Discord channels
+    - Optimized user lookup (skip when not needed)
     """
     
     def __init__(self, config: Config):
@@ -43,18 +44,29 @@ class PolymarketMonitor:
             requests_per_second=config.requests_per_second,
         )
         
-        # Services
-        self.filter = EnrichedBetFilter(
+        # Base filter (BUY, price < 0.70, bet > $999)
+        self.filter = BaseBetFilter(
             min_bet_usd=config.min_bet_usd,
-            max_user_bets=config.max_user_bets,
             max_price=config.max_price,
         )
+        
+        # Tier router
+        self.router = TierRouter(
+            min_bet_usd=config.min_bet_usd,
+            max_price=config.max_price,
+            tier1_bet_threshold=config.tier1_bet_threshold,
+            tier2_mid_bet_threshold=config.tier2_mid_bet_threshold,
+            max_user_bets=config.max_user_bets,
+            price_threshold_50=config.price_threshold_50,
+            price_threshold_20=config.price_threshold_20,
+            price_threshold_10=config.price_threshold_10,
+        )
+        
+        # Discord notifier
         self.notifier = TieredDiscordNotifier(
-            default_webhook=config.discord_webhook_url,
-            high_confidence_webhook=config.discord_webhook_high_confidence,
-            whale_webhook=config.discord_webhook_whale,
-            high_confidence_price=config.high_confidence_price,
-            whale_bet_threshold=config.whale_bet_threshold,
+            webhooks=config.webhooks,
+            router=self.router,
+            status_webhook=config.discord_webhook_url,
             dry_run=config.dry_run,
         )
         
@@ -76,14 +88,18 @@ class PolymarketMonitor:
             "trades_seen": 0,
             "trades_filtered": 0,
             "alerts_sent": 0,
+            "user_lookups": 0,
+            "user_lookups_skipped": 0,
             "errors": 0,
         }
     
     async def start(self) -> None:
         """Start the monitoring loop."""
         logger.info("Starting Polymarket Monitor")
-        logger.info(f"Filter criteria: {self.filter.describe_criteria()}")
-        logger.info(f"Poll interval: {self.config.poll_interval_seconds}s, Trades per fetch: {self.config.trades_per_fetch}")
+        logger.info(f"Base filter: {self.filter.describe_criteria()}")
+        logger.info(f"Tier 1 threshold: bet > ${self.config.tier1_bet_threshold}")
+        logger.info(f"Tier 2 user limit: ≤ {self.config.max_user_bets} bets")
+        logger.info(f"Poll interval: {self.config.poll_interval_seconds}s")
         logger.info(f"Dry run: {self.config.dry_run}")
         
         self._running = True
@@ -91,7 +107,9 @@ class PolymarketMonitor:
         # Send startup notification
         await self.notifier.send_status(
             f"🚀 Polymarket Monitor started\n"
-            f"Filter: {self.filter.describe_criteria()}"
+            f"Base filter: {self.filter.describe_criteria()}\n"
+            f"Tier 1: bet > ${self.config.tier1_bet_threshold:,.0f}\n"
+            f"Tier 2: user bets ≤ {self.config.max_user_bets}"
         )
         
         try:
@@ -124,6 +142,8 @@ class PolymarketMonitor:
             f"Final stats: "
             f"trades_seen={self._stats['trades_seen']}, "
             f"alerts_sent={self._stats['alerts_sent']}, "
+            f"user_lookups={self._stats['user_lookups']}, "
+            f"lookups_skipped={self._stats['user_lookups_skipped']}, "
             f"errors={self._stats['errors']}"
         )
     
@@ -132,7 +152,6 @@ class PolymarketMonitor:
         logger.debug("Starting poll cycle")
         
         # Fetch recent BUY trades with server-side filtering
-        # Only BUY trades are monitored (not sells)
         trades_data = await self.data_api.get_recent_trades(
             limit=self.config.trades_per_fetch,
             min_bet_usd=self.config.min_bet_usd,
@@ -149,82 +168,103 @@ class PolymarketMonitor:
             await self._process_trade(trade_data)
     
     async def _process_trade(self, trade_data: dict[str, Any]) -> None:
-        """Process a single trade.
+        """Process a single trade through the routing pipeline.
+        
+        Pipeline:
+        1. Parse trade data
+        2. Check deduplication
+        3. Apply base filter (BUY, price, bet amount)
+        4. Determine if user lookup is needed
+        5. Route to appropriate tier
+        6. Send alert
         
         Args:
-            trade_data: Raw trade data from API (enriched format).
+            trade_data: Raw trade data from API.
         """
         try:
             # Parse the enriched trade
             trade = EnrichedTrade.from_api_response(trade_data)
             self._stats["trades_seen"] += 1
             
-            # Log every trade above a certain amount for debugging
-            if trade.bet_usd > 5:
-                logger.debug(
-                    f"Processing trade: ${trade.bet_usd:.2f} by {trade.display_name} "
-                    f"on '{trade.title[:40]}...' (ID: {trade.id[:16]}...)"
-                )
-            
             # Basic validation
             if not trade.id or not trade.proxy_wallet:
-                logger.debug(f"Invalid trade data: missing id or wallet")
+                logger.debug("Invalid trade data: missing id or wallet")
                 return
             
             # Check for duplicate
             if self.processed_trades.is_processed(trade.id):
-                if trade.bet_usd > 10:  # Only log for potentially interesting trades
-                    logger.debug(f"Trade {trade.id[:16]}... already processed (${trade.bet_usd:.2f})")
                 return
             
-            # Quick filter on bet amount first
-            if not self.filter.passes_bet_threshold(trade):
+            # Apply base filter
+            if not self.filter.passes_base_criteria(trade):
                 self._stats["trades_filtered"] += 1
                 return
             
-            # Log that we found a potential match
+            # Log potential match
             logger.info(
-                f"🔍 Potential match: ${trade.bet_usd:.2f} bet by {trade.display_name} "
-                f"on '{trade.title[:50]}...'"
+                f"🔍 Potential match: ${trade.bet_usd:.2f} at ${trade.price:.2f} "
+                f"by {trade.display_name} on '{trade.title[:40]}...'"
             )
             
-            # Get user trade count (this requires an API call)
-            trade_count = await self._get_user_trade_count(trade.proxy_wallet)
-            logger.debug(f"User trade count for {trade.display_name}: {trade_count}")
+            # Determine if user lookup is needed for ROUTING
+            needs_user_for_routing = self.router.requires_user_lookup(trade.price, trade.bet_usd)
             
-            # Check user bet count filter
-            if not self.filter.passes_user_bet_count(trade_count):
+            # Always fetch user data for DISPLAY purposes
+            # (account age and lifetime bets should show in all alerts)
+            user_bet_count = await self._get_user_trade_count(trade.proxy_wallet)
+            first_activity = await self._get_user_first_activity(trade.proxy_wallet)
+            self._stats["user_lookups"] += 1
+            
+            logger.debug(
+                f"User lookup: {trade.display_name} has {user_bet_count} bets"
+            )
+            
+            # Route to tier
+            tiers = self.router.determine_tier(
+                price=trade.price,
+                bet_usd=trade.bet_usd,
+                user_bet_count=user_bet_count,
+            )
+            
+            if not tiers:
+                # Doesn't match any tier
                 self._stats["trades_filtered"] += 1
                 self.processed_trades.mark_processed(trade.id)
-                logger.info(f"❌ Filtered: User {trade.display_name} has {trade_count} bets (max={self.filter.max_user_bets})")
+                logger.info(
+                    f"❌ No tier match: ${trade.bet_usd:.2f} at ${trade.price:.2f}, "
+                    f"user_bets={user_bet_count}"
+                )
                 return
             
-            # Get first activity for account age
-            first_activity = await self._get_user_first_activity(trade.proxy_wallet)
-            
-            # Create enriched alert data
+            # Create alert data
             alert = EnrichedAlertData(
                 trade=trade,
-                trade_count=trade_count,
+                trade_count=user_bet_count or 0,
                 first_activity=first_activity,
             )
             
+            # Log routing decision
+            tier_names = [t.value for t in tiers]
+            channels = self.router.get_channels_for_tiers(tiers)
             logger.info(
-                f"📤 Sending alert: ${alert.bet_usd:.2f} by {alert.user_display_name} "
-                f"({alert.lifetime_bets} bets, {alert.account_age_days} days old)"
+                f"📤 Routing alert: ${alert.bet_usd:.2f} at ${alert.trade.price:.2f} "
+                f"→ {tier_names} → channels {channels}"
             )
             
             # Send notification
-            success = await self.notifier.send_enriched_alert(alert)
+            success = await self.notifier.send_enriched_alert(alert, tiers)
             
             if success:
                 self._stats["alerts_sent"] += 1
                 logger.info(
-                    f"✅ Alert sent: ${alert.bet_usd:.2f} by {alert.user_display_name} "
-                    f"on '{alert.market_title[:40]}...'"
+                    f"✅ Alert sent: trade_id={trade.id[:16]}... | "
+                    f"rules={tier_names} | channels={channels}"
                 )
             else:
-                logger.error(f"❌ Failed to send alert for ${alert.bet_usd:.2f} bet")
+                logger.error(
+                    f"❌ Failed to send alert: trade_id={trade.id[:16]}... | "
+                    f"rules={tier_names}"
+                )
             
             # Mark as processed regardless of send success
             self.processed_trades.mark_processed(trade.id)

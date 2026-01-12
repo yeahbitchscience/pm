@@ -1,4 +1,4 @@
-"""Discord webhook notification service with tiered alerts."""
+"""Discord webhook notification service with tiered routing."""
 
 import asyncio
 import logging
@@ -7,46 +7,40 @@ from typing import Optional, List
 
 import httpx
 
-from ..models import AlertData, EnrichedAlertData
+from ..config import Config, WebhookConfig
+from ..models import EnrichedAlertData
+from .routing import AlertTier, TierRouter, TIER_TO_CHANNELS
 
 logger = logging.getLogger(__name__)
 
 
 class TieredDiscordNotifier:
-    """Send tiered notifications to multiple Discord webhooks.
+    """Send tiered notifications to specific Discord webhooks.
     
-    Supports:
-    - Standard alerts (default webhook)
-    - High confidence alerts (price < threshold)
-    - Whale alerts (bet > threshold)
+    Each trade goes to exactly ONE channel (or two for the 20c high-value case).
+    No default fallback - only sends to tier-specific channels.
     """
     
     def __init__(
         self,
-        default_webhook: str,
-        high_confidence_webhook: Optional[str] = None,
-        whale_webhook: Optional[str] = None,
-        high_confidence_price: float = 0.20,
-        whale_bet_threshold: float = 9999.0,
+        webhooks: WebhookConfig,
+        router: TierRouter,
+        status_webhook: Optional[str] = None,
         dry_run: bool = False,
         max_retries: int = 3,
     ):
         """Initialize the tiered Discord notifier.
         
         Args:
-            default_webhook: Default Discord webhook URL.
-            high_confidence_webhook: Webhook for high confidence alerts (price < threshold).
-            whale_webhook: Webhook for whale alerts (bet > threshold).
-            high_confidence_price: Price threshold for high confidence tier.
-            whale_bet_threshold: Bet threshold for whale tier.
+            webhooks: WebhookConfig with all 10 channel URLs.
+            router: TierRouter for determining alert destinations.
+            status_webhook: Optional webhook for status messages.
             dry_run: If True, log notifications instead of sending.
             max_retries: Maximum retry attempts for failed sends.
         """
-        self.default_webhook = default_webhook
-        self.high_confidence_webhook = high_confidence_webhook
-        self.whale_webhook = whale_webhook
-        self.high_confidence_price = high_confidence_price
-        self.whale_bet_threshold = whale_bet_threshold
+        self.webhooks = webhooks
+        self.router = router
+        self.status_webhook = status_webhook
         self.dry_run = dry_run
         self.max_retries = max_retries
         self._client: Optional[httpx.AsyncClient] = None
@@ -63,68 +57,21 @@ class TieredDiscordNotifier:
             await self._client.aclose()
             self._client = None
     
-    def _get_tier(self, alert: EnrichedAlertData) -> str:
-        """Determine the alert tier based on trade characteristics.
-        
-        Args:
-            alert: The alert data.
-            
-        Returns:
-            Tier name: 'whale', 'high_confidence', or 'standard'
-        """
-        # Whale tier takes priority
-        if alert.bet_usd > self.whale_bet_threshold:
-            return "whale"
-        
-        # High confidence tier
-        if alert.trade.price < self.high_confidence_price:
-            return "high_confidence"
-        
-        return "standard"
-    
-    def _get_webhooks_for_tier(self, tier: str) -> List[str]:
-        """Get the webhook URLs for a given tier.
-        
-        Args:
-            tier: The alert tier.
-            
-        Returns:
-            List of webhook URLs to send to.
-        """
-        webhooks = []
-        
-        if tier == "whale" and self.whale_webhook:
-            webhooks.append(self.whale_webhook)
-        elif tier == "high_confidence" and self.high_confidence_webhook:
-            webhooks.append(self.high_confidence_webhook)
-        
-        # Always send to default webhook as well
-        webhooks.append(self.default_webhook)
-        
-        return webhooks
-    
-    def _format_enriched_embed(self, alert: EnrichedAlertData, tier: str) -> dict:
-        """Format an enriched alert as a Discord embed.
+    def _format_embed(self, alert: EnrichedAlertData, tier: AlertTier) -> dict:
+        """Format an alert as a Discord embed with full details.
         
         Args:
             alert: The enriched alert data to format.
-            tier: The alert tier for special formatting.
+            tier: The alert tier for formatting.
             
         Returns:
             Discord embed dictionary.
         """
-        # Determine embed color and title based on tier
-        if tier == "whale":
-            color = 0xFF0000  # Red for whale
-            title = "🐋 WHALE ALERT!"
-        elif tier == "high_confidence":
-            color = 0xFFD700  # Gold for high confidence
-            title = "🎯 HIGH CONFIDENCE ALERT!"
-        else:
-            color = 0x00FF00  # Green for standard
-            title = "📊 Insider Bet Detected"
+        title, color, emoji = self.router.get_tier_display_info(tier)
         
-        # Build the embed
+        # Calculate shares
+        shares = alert.trade.size
+        
         embed = {
             "title": title,
             "color": color,
@@ -140,8 +87,8 @@ class TieredDiscordNotifier:
                     "inline": True,
                 },
                 {
-                    "name": "🎲 Outcome",
-                    "value": alert.outcome or "N/A",
+                    "name": "📦 Shares",
+                    "value": f"{shares:,.0f}",
                     "inline": True,
                 },
                 {
@@ -150,7 +97,12 @@ class TieredDiscordNotifier:
                     "inline": False,
                 },
                 {
-                    "name": "👤 User",
+                    "name": "🎲 Outcome",
+                    "value": alert.outcome or "N/A",
+                    "inline": True,
+                },
+                {
+                    "name": "👤 Trader",
                     "value": f"[{alert.user_display_name}]({alert.user_profile_url})",
                     "inline": True,
                 },
@@ -166,7 +118,7 @@ class TieredDiscordNotifier:
                 },
             ],
             "footer": {
-                "text": f"Tier: {tier.upper()} | Trade: {alert.trade.id[:16]}...",
+                "text": f"Rule: {tier.value} | Trade: {alert.trade.id[:16]}...",
             },
             "timestamp": alert.timestamp.isoformat(),
         }
@@ -177,19 +129,34 @@ class TieredDiscordNotifier:
         
         return embed
     
-    async def _send_to_webhook(self, webhook_url: str, embed: dict, description: str) -> bool:
-        """Send an embed to a specific webhook.
+    async def _send_to_webhook(
+        self, 
+        webhook_url: str, 
+        embed: dict, 
+        trade_id: str,
+        tier: AlertTier,
+        channel: int,
+    ) -> bool:
+        """Send an embed to a specific webhook with logging.
         
         Args:
             webhook_url: The Discord webhook URL.
             embed: The embed dictionary.
-            description: Description for logging.
+            trade_id: Trade ID for logging.
+            tier: Alert tier for logging.
+            channel: Channel number for logging.
             
         Returns:
             True if sent successfully.
         """
         if self.dry_run:
-            logger.info(f"[DRY RUN] Would send to {webhook_url[:50]}...: {description}")
+            logger.info(
+                f"[DRY RUN] Would send alert: "
+                f"trade_id={trade_id[:16]}... | "
+                f"rule={tier.value} | "
+                f"channel={channel} | "
+                f"webhook={webhook_url[:50]}..."
+            )
             return True
         
         payload = {"embeds": [embed]}
@@ -201,6 +168,12 @@ class TieredDiscordNotifier:
                 response = await client.post(webhook_url, json=payload)
                 
                 if response.status_code == 204:
+                    logger.info(
+                        f"✅ Alert sent: "
+                        f"trade_id={trade_id[:16]}... | "
+                        f"rule={tier.value} | "
+                        f"channel={channel}"
+                    )
                     return True
                 
                 if response.status_code == 429:
@@ -222,35 +195,60 @@ class TieredDiscordNotifier:
                 logger.warning(f"Discord request error (attempt {attempt + 1}): {e}")
                 await asyncio.sleep(2 ** attempt)
         
-        logger.error(f"Failed to send to webhook after {self.max_retries} attempts: {last_error}")
+        logger.error(
+            f"❌ Failed to send alert after {self.max_retries} attempts: "
+            f"trade_id={trade_id[:16]}... | rule={tier.value} | error={last_error}"
+        )
         return False
     
-    async def send_enriched_alert(self, alert: EnrichedAlertData) -> bool:
-        """Send an enriched bet alert to appropriate Discord channels.
+    async def send_enriched_alert(
+        self, 
+        alert: EnrichedAlertData,
+        tiers: List[AlertTier],
+    ) -> bool:
+        """Send an enriched bet alert to the appropriate Discord channel(s).
+        
+        Each trade is sent to exactly the channel(s) determined by the router.
         
         Args:
             alert: The enriched alert data to send.
+            tiers: List of tiers (usually 1, but 2 for 20c high-value).
             
         Returns:
             True if sent to at least one webhook successfully.
         """
-        tier = self._get_tier(alert)
-        webhooks = self._get_webhooks_for_tier(tier)
-        embed = self._format_enriched_embed(alert, tier)
-        description = f"${alert.bet_usd:.2f} bet at ${alert.trade.price:.2f} by {alert.user_display_name}"
+        if not tiers:
+            logger.warning(f"No tiers provided for trade {alert.trade.id[:16]}...")
+            return False
         
-        logger.info(f"Sending {tier.upper()} alert: {description}")
-        
-        # Send to all relevant webhooks
         results = []
-        for webhook in webhooks:
-            success = await self._send_to_webhook(webhook, embed, description)
-            results.append(success)
         
-        return any(results)
+        for tier in tiers:
+            channels = TIER_TO_CHANNELS.get(tier, [])
+            
+            for channel in channels:
+                webhook_url = self.webhooks.get_channel(channel)
+                
+                if not webhook_url:
+                    logger.warning(
+                        f"No webhook configured for channel {channel} (tier={tier.value})"
+                    )
+                    continue
+                
+                embed = self._format_embed(alert, tier)
+                success = await self._send_to_webhook(
+                    webhook_url=webhook_url,
+                    embed=embed,
+                    trade_id=alert.trade.id,
+                    tier=tier,
+                    channel=channel,
+                )
+                results.append(success)
+        
+        return any(results) if results else False
     
     async def send_status(self, message: str) -> bool:
-        """Send a simple status message to the default Discord channel.
+        """Send a simple status message to the status webhook.
         
         Args:
             message: The status message.
@@ -258,6 +256,10 @@ class TieredDiscordNotifier:
         Returns:
             True if sent successfully.
         """
+        if not self.status_webhook:
+            logger.warning("No status webhook configured")
+            return False
+        
         if self.dry_run:
             logger.info(f"[DRY RUN] Would send status: {message}")
             return True
@@ -266,25 +268,12 @@ class TieredDiscordNotifier:
         
         try:
             client = await self._get_client()
-            response = await client.post(self.default_webhook, json=payload)
+            response = await client.post(self.status_webhook, json=payload)
             return response.status_code == 204
         except Exception as e:
             logger.error(f"Failed to send status message: {e}")
             return False
 
 
-# Keep backwards compatibility
-class DiscordNotifier(TieredDiscordNotifier):
-    """Backwards-compatible Discord notifier."""
-    
-    def __init__(
-        self,
-        webhook_url: str,
-        dry_run: bool = False,
-        max_retries: int = 3,
-    ):
-        super().__init__(
-            default_webhook=webhook_url,
-            dry_run=dry_run,
-            max_retries=max_retries,
-        )
+# Backwards compatibility alias
+DiscordNotifier = TieredDiscordNotifier
